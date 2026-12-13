@@ -1,11 +1,11 @@
 #!/bin/sh
 # cch installer.
-#   curl -fsSL https://raw.githubusercontent.com/campos2504/cch/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/campos2504/conch/main/install.sh | sh
 #   ./install.sh --from-source     (inside a local clone)
 # Env: CCH_INSTALL_DIR (default ~/.local/bin)
 set -eu
 
-REPO="campos2504/cch"
+REPO="campos2504/conch"
 INSTALL_DIR="${CCH_INSTALL_DIR:-$HOME/.local/bin}"
 FROM_SOURCE=0
 
@@ -72,7 +72,7 @@ install_cargo_git() {
 
 install_local() {
   have cargo || { err "cargo not found; install Rust (https://rustup.rs)"; return 1; }
-  [ -f Cargo.toml ] || { err "run --from-source inside the cch repository"; return 1; }
+  [ -f Cargo.toml ] || { err "run --from-source inside the conch repository"; return 1; }
   say "building with cargo build --release"
   cargo build --release
   install -m 755 target/release/cch "$INSTALL_DIR/cch"

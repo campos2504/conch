@@ -10,9 +10,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/campos2504/cch/releases/latest"><img src="https://img.shields.io/github/v/release/campos2504/cch?color=d97757" alt="Latest release"></a>
-  <a href="https://github.com/campos2504/cch/actions/workflows/ci.yml"><img src="https://github.com/campos2504/cch/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/campos2504/cch" alt="MIT license"></a>
+  <a href="https://github.com/campos2504/conch/releases/latest"><img src="https://img.shields.io/github/v/release/campos2504/conch?color=d97757" alt="Latest release"></a>
+  <a href="https://github.com/campos2504/conch/actions/workflows/ci.yml"><img src="https://github.com/campos2504/conch/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/campos2504/conch" alt="MIT license"></a>
 </p>
 
 ---
@@ -55,12 +55,12 @@ Completions for bash, zsh and fish are installed automatically. Upgrade with `br
 ### Install script
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/campos2504/cch/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/campos2504/conch/main/install.sh | sh
 ```
 
 The script:
 
-1. Downloads the prebuilt binary for your platform from the [latest release](https://github.com/campos2504/cch/releases/latest).
+1. Downloads the prebuilt binary for your platform from the [latest release](https://github.com/campos2504/conch/releases/latest).
 2. Installs it into `~/.local/bin`.
 3. Installs shell completions for fish, bash and zsh.
 
@@ -69,22 +69,22 @@ If no prebuilt binary matches your platform, it builds from source with `cargo`.
 To install somewhere else, set `CCH_INSTALL_DIR`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/campos2504/cch/main/install.sh | CCH_INSTALL_DIR=/usr/local/bin sh
+curl -fsSL https://raw.githubusercontent.com/campos2504/conch/main/install.sh | CCH_INSTALL_DIR=/usr/local/bin sh
 ```
 
 Make sure the install directory is on your `PATH`. The installer prints a warning if it is not.
 
 ### Prebuilt binaries
 
-Download the archive for your platform from the [releases page](https://github.com/campos2504/cch/releases/latest), extract it, and move `cch` to a directory on your `PATH`.
+Download the archive for your platform from the [releases page](https://github.com/campos2504/conch/releases/latest), extract it, and move `cch` to a directory on your `PATH`.
 
 ### From source
 
 Requires a recent stable Rust toolchain.
 
 ```sh
-git clone https://github.com/campos2504/cch
-cd cch
+git clone https://github.com/campos2504/conch
+cd conch
 ./install.sh --from-source     # or: cargo install --path .
 ```
 

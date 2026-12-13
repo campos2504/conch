@@ -1,6 +1,6 @@
 # cch mod for Claude Code
 
-The hermit crab of [cch](https://github.com/campos2504/cch) inside Claude Code. cch moves a conversation
+The hermit crab of [cch](https://github.com/campos2504/conch) inside Claude Code. cch moves a conversation
 between Claude accounts the way a hermit crab moves between shells; this mod shows which shell the chat
 lives in and how full it is.
 
@@ -21,5 +21,5 @@ The band only shows in chats opened by cch (`cch 3`, `cch auto`, ...).
 cch mod install
 ```
 
-or, at a Claude Code prompt: `/plugin install cch --marketplace campos2504/cch`.
+or, at a Claude Code prompt: `/plugin install cch --marketplace campos2504/conch`.
 Remove it with `cch mod uninstall`.
