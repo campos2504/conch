@@ -32,6 +32,7 @@ The conversation is the shell and stays put. The account is the crab that moves 
 - **No login interruptions.** Each chat refreshes its own login, safely alongside other chats on the same account.
 - **Usage overview.** `cch` shows the 5-hour and 7-day usage, reset times and login status of all accounts. Reading usage costs no tokens.
 - **Your setup follows you.** Settings, `CLAUDE.md`, skills, agents, commands, plugins, mods in development, folder trust and MCP servers are the same on every account.
+- **API-key accounts.** Besides subscriptions, register a pay-per-token account with `cch add 3 --api`. The key is kept in the macOS Keychain, never on the command line.
 - **Aliases and a default account.** Refer to accounts by number or by name (`cch work`), and set a default with `cch use`.
 - **Shell completions** for fish, bash and zsh, including account names and current usage.
 - **Small, dependency-free binary**, written in Rust.
@@ -144,7 +145,14 @@ cch
 cch 2 -c        # or: cch work -c
 ```
 
-**4. Optionally, set a default account** so a plain `cch -c` uses it:
+**4. Optionally, add an API-key account.** It is billed per token instead of using a subscription, so it has no 5-hour or 7-day limits and `cch auto` never picks it. The key is asked with the input hidden (or read from stdin) and stored in the macOS Keychain (on Linux, a `0600` file in the account directory):
+
+```sh
+cch add 3 --api --name api
+cch 3 -c        # continue the conversation, now billed to the API key
+```
+
+**5. Optionally, set a default account** so a plain `cch -c` uses it:
 
 ```sh
 cch use 2
@@ -192,11 +200,12 @@ cch work -hu -m "hi" # account "work", Haiku, sending a message
 | Command | Description |
 | --- | --- |
 | `cch add N [-n NAME] [DIR]` | Register account `N` and log in once. `DIR` defaults to `~/.local/share/cch/accounts/N` (`-n`, `--name`) |
-| `cch login N` | Log in to account `N` again |
+| `cch add N --api [-n NAME] [DIR]` | Register an API-key account. Asks for the key (`sk-ant-…`) with the input hidden, or reads it from stdin: `cch add 3 --api < key.txt` |
+| `cch login N` | Log in to account `N` again (for an API account: asks for the key again) |
 | `cch name N NAME` | Set a name for account `N` (`cch name N -` removes it) |
 | `cch use N` | Set the default account for the current Claude config dir |
 | `cch unset` | Clear the default account; `claude` then uses its own login |
-| `cch remove N` | Unregister account `N` (its directory is kept) |
+| `cch remove N` | Unregister account `N` (its directory is kept; the API key of an API account is deleted) |
 
 ### Information and maintenance
 
@@ -255,6 +264,7 @@ Usage is read through the Claude Code control protocol (`get_usage`), which cost
 | --- | --- |
 | `~/.config/cch/accounts.json` | Account registry (numbers, names, directories) |
 | `~/.local/share/cch/accounts/N/` | Login of each account created with `cch add` |
+| Keychain item `cch-api-key` (account `N`) | API key of an API-key account on macOS; on Linux `.cch-api-key` (mode `0600`) in the account directory |
 | `~/.cache/cch/usage.json` | Last usage read, used by shell completions |
 | `<claude config dir>/.cch-account` | Default account for that Claude config dir |
 
@@ -270,6 +280,7 @@ Usage is read through the Claude Code control protocol (`get_usage`), which cost
 
 - Switching accounts happens between chats: exit the current chat, then run `cch N -c`. A running chat cannot change accounts.
 - An account shares its conversations with the Claude config dir `cch` was last run from. Using the same account from two different Claude config dirs at the same time sends both conversations to the most recent one.
+- An API-key account has no 5-hour or 7-day usage to show: `cch` lists it as pay per token, and `cch auto` skips it so it never spends money on its own.
 - `Ctrl+C` is handled by `claude`; `cch` does not intercept it.
 
 ## Terms of use

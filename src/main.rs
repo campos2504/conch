@@ -36,8 +36,11 @@ cch - open Claude Code with another account, no re-login, same conversation
   cch unset              no default account: claude uses its own login
   cch add 5 [-n name] [dir]
                          register account 5 (creates the dir, logs in once)
-  cch login 5            redo the login of account 5
-  cch remove 5           unregister account 5 (the dir is kept)
+  cch add 5 --api [-n name]
+                         register an API-key account (key asked hidden, kept in the
+                         macOS Keychain; billed per token, skipped by cch auto)
+  cch login 5            redo the login of account 5 (an API account: asks the key again)
+  cch remove 5           unregister account 5 (the dir is kept; an API key is deleted)
   cch name 5 work        set an alias for account 5 (cch name 5 - removes it)
   cch mcp                MCP servers and which accounts have them
   cch sync               share settings, plugins and MCP servers with every account now
@@ -151,6 +154,8 @@ const USAGE_ARGS: &[&str] = &[
 struct Account {
     dir: PathBuf,
     name: Option<String>,
+    /// Pay-per-token account: logs in with an API key (kept in the Keychain), not a subscription.
+    api: bool,
 }
 type Accounts = BTreeMap<u32, Account>;
 
@@ -183,7 +188,7 @@ fn write_atomic(file: &Path, data: &[u8]) -> io::Result<()> {
     fs::rename(tmp, file)
 }
 
-/* ---------------- registry: ~/.config/cch/accounts.json = {"1": {"dir": "...", "name": "work"}, ...} ---------------- */
+/* ---------------- registry: ~/.config/cch/accounts.json = {"1": {"dir": "...", "name": "work", "api": true}, ...} ---------------- */
 
 fn registry_file(name: &str) -> PathBuf {
     xdg("XDG_CONFIG_HOME", ".config").join("cch").join(name)
@@ -194,11 +199,11 @@ fn parse_registry(v: &Value) -> Accounts {
     let Value::Object(m) = v else { return Accounts::new() };
     m.iter()
         .filter_map(|(k, v)| {
-            let (dir, name) = match v {
-                Value::String(s) => (s.as_str(), None),
-                _ => (v["dir"].as_str()?, v["name"].as_str().map(String::from)),
+            let (dir, name, api) = match v {
+                Value::String(s) => (s.as_str(), None, false),
+                _ => (v["dir"].as_str()?, v["name"].as_str().map(String::from), v["api"] == true),
             };
-            Some((k.parse().ok()?, Account { dir: PathBuf::from(dir), name }))
+            Some((k.parse().ok()?, Account { dir: PathBuf::from(dir), name, api }))
         })
         .collect()
 }
@@ -240,7 +245,7 @@ fn import_claude_limits() -> Accounts {
             Ok(n) if n > 0 && !c.contains_key(&n) => n,
             _ => (1..).find(|n| !c.contains_key(n)).unwrap(),
         };
-        c.insert(n, Account { dir: PathBuf::from(path), name: None });
+        c.insert(n, Account { dir: PathBuf::from(path), name: None, api: false });
     }
     c
 }
@@ -253,6 +258,9 @@ fn save(c: &Accounts) -> io::Result<()> {
             o.insert("dir".into(), json!(a.dir));
             if let Some(name) = &a.name {
                 o.insert("name".into(), json!(name));
+            }
+            if a.api {
+                o.insert("api".into(), json!(true));
             }
             (n.to_string(), Value::Object(o))
         })
@@ -619,6 +627,133 @@ fn email(dir: &Path) -> String {
     read_json(&dir.join(".claude.json"))
         .and_then(|v| v["oauthAccount"]["emailAddress"].as_str().map(String::from))
         .unwrap_or_else(|| "?".into())
+}
+
+/// What identifies an account to a person: the e-mail of a subscription, "API key …1234" for an API account.
+fn who(n: u32, a: &Account) -> String {
+    if !a.api {
+        return email(&a.dir);
+    }
+    match key_get(n, &a.dir) {
+        Some(k) => format!("API key …{}", &k[k.len().saturating_sub(4)..]),
+        None => "API key (missing)".into(),
+    }
+}
+
+/* ---------------- API keys: macOS Keychain (service "cch-api-key", account = number); elsewhere a 0600 file ---------------- */
+
+const KEY_SERVICE: &str = "cch-api-key";
+
+/// Anthropic keys are `sk-ant-` plus [A-Za-z0-9_-]; anything else is refused (it also keeps the Keychain command safe).
+fn valid_key(k: &str) -> bool {
+    k.starts_with("sk-ant-") && k.len() >= 20 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+#[cfg(target_os = "macos")]
+fn key_get(n: u32, _: &Path) -> Option<String> {
+    let out = Command::new("security")
+        .args(["find-generic-password", "-s", KEY_SERVICE, "-a", &n.to_string(), "-w"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let k = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !k.is_empty()).then_some(k)
+}
+
+/// `security -i` reads the command from stdin, so the key never shows up in the process list.
+#[cfg(target_os = "macos")]
+fn key_set(n: u32, _: &Path, key: &str) -> Result<(), String> {
+    let mut p = Command::new("security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run `security`: {e}"))?;
+    let cmd = format!("add-generic-password -U -s {KEY_SERVICE} -a {n} -l \"cch API key (account {n})\" -w {key}\n");
+    p.stdin.take().ok_or("no stdin")?.write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
+    let out = p.wait_with_output().map_err(|e| e.to_string())?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() && !err.contains("security:") && key_get(n, Path::new("")).as_deref() == Some(key) {
+        Ok(())
+    } else {
+        Err(format!("could not save the key in the Keychain: {}", err.trim()))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn key_delete(n: u32, _: &Path) {
+    let _ = Command::new("security")
+        .args(["delete-generic-password", "-s", KEY_SERVICE, "-a", &n.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn key_get(_: u32, dir: &Path) -> Option<String> {
+    let k = fs::read_to_string(dir.join(".cch-api-key")).ok()?.trim().to_string();
+    (!k.is_empty()).then_some(k)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn key_set(_: u32, dir: &Path, key: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = dir.join(".cch-api-key");
+    let _ = fs::remove_file(&f);
+    let mut o = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&f).map_err(|e| e.to_string())?;
+    o.write_all(key.as_bytes()).map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn key_delete(_: u32, dir: &Path) {
+    let _ = fs::remove_file(dir.join(".cch-api-key"));
+}
+
+/// Reads the key without echo when on a terminal; from stdin otherwise (cch add 3 --api < key.txt).
+fn read_key() -> Result<String, String> {
+    let tty = io::stdin().is_terminal();
+    if tty {
+        eprint!("API key (sk-ant-…, input hidden): ");
+        let _ = io::stderr().flush();
+        let _ = Command::new("stty").arg("-echo").status();
+    }
+    let mut line = String::new();
+    let r = io::stdin().read_line(&mut line);
+    if tty {
+        let _ = Command::new("stty").arg("echo").status();
+        eprintln!();
+    }
+    r.map_err(|e| e.to_string())?;
+    let k = line.trim().to_string();
+    if valid_key(&k) { Ok(k) } else { Err("that does not look like an Anthropic API key (sk-ant-…)".into()) }
+}
+
+/// Reads a key, stores it, and tells claude in the account dir that this key is already approved
+/// (otherwise claude asks once, per account dir, whether to use it).
+fn set_api_key(n: u32, dir: &Path) -> Result<(), String> {
+    let key = read_key()?;
+    key_set(n, dir, &key)?;
+    approve_key(dir, &key);
+    Ok(())
+}
+
+/// claude remembers an approved key by its last 20 characters in `customApiKeyResponses` of `.claude.json`.
+fn approve_key(dir: &Path, key: &str) {
+    let file = dir.join(".claude.json");
+    let mut v = read_json(&file).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let tail = &key[key.len().saturating_sub(20)..];
+    let mut approved: Vec<Value> = v["customApiKeyResponses"]["approved"].as_array().cloned().unwrap_or_default();
+    if approved.iter().any(|a| a == tail) && v["hasCompletedOnboarding"] == true {
+        return;
+    }
+    approved.push(json!(tail));
+    v["customApiKeyResponses"]["approved"] = json!(approved);
+    if v["customApiKeyResponses"]["rejected"].is_null() {
+        v["customApiKeyResponses"]["rejected"] = json!([]);
+    }
+    v["hasCompletedOnboarding"] = json!(true);
+    let _ = write_claude_json(&file, &v);
 }
 
 /// claude command for an account dir, with no outside credential leaking in.
@@ -1179,12 +1314,13 @@ fn color(pct: f64, tty: bool) -> (&'static str, &'static str) {
 fn query_all(accounts: &Accounts) -> Vec<(u32, Result<(Window, Window), String>)> {
     let jobs: Vec<_> = accounts
         .iter()
+        .filter(|(_, a)| !a.api) // API accounts have no 5h/7d windows: nothing to read
         .map(|(&n, a)| {
             let d = a.dir.clone();
             (n, thread::spawn(move || query(&d)))
         })
         .collect();
-    with_spinner(&format!("checking {} account(s)…", accounts.len()), || {
+    with_spinner(&format!("checking {} account(s)…", jobs.len()), || {
         jobs.into_iter().map(|(n, h)| (n, h.join().unwrap_or_else(|_| Err("failed".into())))).collect()
     })
 }
@@ -1220,33 +1356,41 @@ fn auto(args: &[String]) -> ExitCode {
 }
 
 fn usage_once(accounts: &Accounts, tty: bool) -> bool {
-    let done = query_all(accounts);
+    let mut done: BTreeMap<_, _> = query_all(accounts).into_iter().collect();
     let def = default_account();
     let wname = accounts.values().filter_map(|a| a.name.as_ref()).map(|s| s.len()).max().unwrap_or(0).max(4);
     let fancy = fancy(tty);
     // the e-mail column shrinks to fit the terminal (the rest of a row takes about 60 columns)
-    let wmail = term_width().saturating_sub(62 + wname).clamp(12, 34);
+    let wmail = term_width().saturating_sub(62 + wname).clamp(14, 34);
     let (h, z) = if fancy { (DIM, RESET) } else { ("", "") };
     let wcell = if fancy { 17 } else { 16 };
     println!("{h}   {:>2}  {:<wname$}  {:<wmail$} {:>wcell$}  {:>wcell$}  login{z}", "no", "name", "account", "5 hours", "7 days");
     let mut results = Vec::new();
-    for (n, r) in done {
-        let a = &accounts[&n];
+    for (&n, a) in accounts {
         let mark = match (def == Some(n), fancy) {
             (true, true) => format!("{ORANGE}*{RESET}"),
             (true, false) => "*".into(),
             _ => " ".into(),
         };
-        let validity = match login(&a.dir) {
-            Some(l) if l.expires > now_ms() => format!("ok, {}", until(l.expires)),
-            Some(_) => "expired".into(),
-            None => "no login".into(),
+        let validity = if a.api {
+            if key_get(n, &a.dir).is_some() { "key ok".into() } else { "no key".to_string() }
+        } else {
+            match login(&a.dir) {
+                Some(l) if l.expires > now_ms() => format!("ok, {}", until(l.expires)),
+                Some(_) => "expired".into(),
+                None => "no login".into(),
+            }
         };
-        let mut who = email(&a.dir);
+        let mut who = who(n, a);
         if who.chars().count() > wmail {
             who = who.chars().take(wmail - 1).collect::<String>() + "…";
         }
         let name = a.name.as_deref().unwrap_or("");
+        if a.api {
+            println!(" {mark} {n:>2}  {name:<wname$}  {who:<wmail$} {h}pay per token, no 5h/7d limits{z}  {validity}");
+            continue;
+        }
+        let r = done.remove(&n).unwrap_or_else(|| Err("failed".into()));
         let col = |(u, t): Window| {
             let (c, z) = color(u, tty && fancy);
             let reset = t.map(until).unwrap_or_default();
@@ -1324,8 +1468,18 @@ fn open(n: Option<u32>, args: &[String]) -> ExitCode {
         return erro(&format!("account {n} is not registered (cch add {n})"));
     }
     let dir = account_dir(&accounts, n);
-    let Some(l) = login(&dir) else {
-        return erro(&format!("account {n} has no login (cch login {n})"));
+    let key = if accounts[&n].api {
+        match key_get(n, &dir) {
+            Some(k) => Some(k),
+            None => return erro(&format!("account {n} has no API key (cch login {n})")),
+        }
+    } else {
+        None
+    };
+    let l = match login(&dir) {
+        Some(l) => Some(l),
+        None if key.is_some() => None,
+        None => return erro(&format!("account {n} has no login (cch login {n})")),
     };
     if let Err(e) = link_shared(&dir, &base) {
         return erro(&format!("could not share the conversations of {} with account {n}: {e}", base.display()));
@@ -1334,18 +1488,29 @@ fn open(n: Option<u32>, args: &[String]) -> ExitCode {
         eprintln!("cch: could not sync folder trust and MCP servers with account {n}: {e}");
     }
     // claude itself refreshes an expired login on start and keeps it fresh during the chat
-    let state = if l.expires > now_ms() { format!("login valid for {}", until(l.expires)) } else { "login will be refreshed".into() };
+    let state = match &l {
+        _ if key.is_some() => "API key, billed per token".to_string(),
+        Some(l) if l.expires > now_ms() => format!("login valid for {}", until(l.expires)),
+        _ => "login will be refreshed".into(),
+    };
+    if let Some(k) = &key {
+        approve_key(&dir, k);
+    }
     if fancy(io::stderr().is_terminal()) {
         // a small crab (orange) moving into the account's shell
         eprintln!(
             "\x1b[38;2;217;119;87m▚▞\x1b[0m \x1b[1maccount {}\x1b[0m \x1b[2m{} · {state}\x1b[0m",
             label(&accounts, n),
-            email(&dir)
+            who(n, &accounts[&n])
         );
     } else {
-        eprintln!("cch: account {} ({}), {state}", label(&accounts, n), email(&dir));
+        eprintln!("cch: account {} ({}), {state}", label(&accounts, n), who(n, &accounts[&n]));
     }
-    run(claude_for(&dir).args(&rest).env(HOME_ENV, &base))
+    let mut cmd = claude_for(&dir);
+    if let Some(k) = &key {
+        cmd.env("ANTHROPIC_API_KEY", k);
+    }
+    run(cmd.args(&rest).env(HOME_ENV, &base))
 }
 
 /// Runs claude as a child: cch ignores Ctrl+C (it belongs to claude) and returns its exit code.
@@ -1377,7 +1542,7 @@ fn use_account(arg: Option<&str>) -> ExitCode {
             let accounts = load();
             match resolve(&accounts, s) {
                 Ok(n) => write_atomic(&file, format!("{n}\n").as_bytes())
-                    .map(|_| println!("default account: {} ({})", label(&accounts, n), email(&accounts[&n].dir))),
+                    .map(|_| println!("default account: {} ({})", label(&accounts, n), who(n, &accounts[&n]))),
                 Err(e) => return erro(&e),
             }
         }
@@ -1401,21 +1566,23 @@ fn do_login(n: u32, dir: &Path) -> bool {
     ok && login(dir).is_some()
 }
 
-/// `cch add N [-n alias] [dir]`
+/// `cch add N [--api] [-n alias] [dir]`
 fn add(args: &[String]) -> ExitCode {
+    const USAGE: &str = "usage: cch add N [--api] [-n alias] [dir]";
     let Some(n) = args.first().and_then(|s| s.parse::<u32>().ok()).filter(|&n| n > 0) else {
-        return erro("usage: cch add N [-n alias] [dir]");
+        return erro(USAGE);
     };
-    let (mut name, mut dir) = (None, None);
+    let (mut name, mut dir, mut api) = (None, None, false);
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--api" => api = true,
             "--name" | "-n" => match it.next() {
                 Some(v) => name = Some(v.clone()),
                 None => return erro("--name needs a value"),
             },
             _ if dir.is_none() => dir = Some(a.clone()),
-            _ => return erro("usage: cch add N [-n alias] [dir]"),
+            _ => return erro(USAGE),
         }
     }
     let mut accounts = load();
@@ -1430,20 +1597,31 @@ fn add(args: &[String]) -> ExitCode {
     if let Err(e) = fs::create_dir_all(&dir) {
         return erro(&format!("could not create {}: {e}", dir.display()));
     }
-    if login(&dir).is_none() && !do_login(n, &dir) {
+    if api {
+        if let Err(e) = set_api_key(n, &dir) {
+            return erro(&format!("{e}; nothing was registered"));
+        }
+    } else if login(&dir).is_none() && !do_login(n, &dir) {
         return erro("the login did not finish; nothing was registered");
     }
-    accounts.insert(n, Account { dir: dir.clone(), name });
+    accounts.insert(n, Account { dir: dir.clone(), name, api });
     if let Err(e) = save(&accounts) {
         return erro(&e.to_string());
     }
-    println!("account {} registered: {} ({})", label(&accounts, n), email(&dir), dir.display());
+    println!("account {} registered: {} ({})", label(&accounts, n), who(n, &accounts[&n]), dir.display());
     ExitCode::SUCCESS
 }
 
 fn relogin(s: &str) -> ExitCode {
     let accounts = load();
     match resolve(&accounts, s) {
+        Ok(n) if accounts[&n].api => match set_api_key(n, &accounts[&n].dir) {
+            Ok(()) => {
+                println!("API key of account {} updated: {}", label(&accounts, n), who(n, &accounts[&n]));
+                ExitCode::SUCCESS
+            }
+            Err(e) => erro(&e),
+        },
         Ok(n) if do_login(n, &accounts[&n].dir) => {
             println!("login of account {} done: {}", label(&accounts, n), email(&accounts[&n].dir));
             ExitCode::SUCCESS
@@ -1463,7 +1641,14 @@ fn remove(s: &str) -> ExitCode {
     let a = accounts.remove(&n).unwrap();
     match save(&accounts) {
         Ok(()) => {
-            println!("account {lbl} removed from the registry (the dir {} is kept)", a.dir.display());
+            if a.api {
+                key_delete(n, &a.dir);
+            }
+            println!(
+                "account {lbl} removed from the registry (the dir {} is kept{})",
+                a.dir.display(),
+                if a.api { "; its API key was deleted" } else { "" }
+            );
             ExitCode::SUCCESS
         }
         Err(e) => erro(&e.to_string()),
@@ -1604,13 +1789,22 @@ fn doctor(args: &[String]) -> ExitCode {
             println!("{bad} account {l}: dir {} is missing (cch remove {n}, then cch add {n})", a.dir.display());
             continue;
         }
-        match login(&a.dir) {
-            None => {
+        if a.api {
+            if key_get(n, &a.dir).is_none() {
                 problems += 1;
-                println!("{bad} account {l}: no login (cch login {n})");
+                println!("{bad} account {l}: no API key (cch login {n})");
                 continue;
             }
-            Some(_) => println!("{ok} account {l}: {}", email(&a.dir)),
+            println!("{ok} account {l}: {}", who(n, a));
+        } else {
+            match login(&a.dir) {
+                None => {
+                    problems += 1;
+                    println!("{bad} account {l}: no login (cch login {n})");
+                    continue;
+                }
+                Some(_) => println!("{ok} account {l}: {}", email(&a.dir)),
+            }
         }
         if same_dir(&a.dir, &base) {
             continue;
@@ -1766,7 +1960,7 @@ fn complete(only_accounts: bool) {
     for (n, a) in &accounts {
         let c = &cache[n.to_string()];
         let cached = (|| Some((c["five_hour"].as_f64()?, c["seven_day"].as_f64()?, c["at"].as_i64()?)))();
-        let d = describe(&email(&a.dir), cached, now);
+        let d = describe(&who(*n, a), cached, now);
         out += &format!("{n}\t{d}\n");
         if let Some(name) = &a.name {
             out += &format!("{name}\t{d}\n");
@@ -1780,6 +1974,7 @@ complete -c cch -f
 complete -c cch -n '__fish_use_subcommand' -a '(cch __complete)'
 complete -c cch -n '__fish_seen_subcommand_from use login remove name; and __fish_is_nth_token 2' -a '(cch __complete accounts)'
 complete -c cch -n '__fish_seen_subcommand_from add' -F
+complete -c cch -n '__fish_seen_subcommand_from add' -l api -d 'API-key account, billed per token'
 complete -c cch -n '__fish_seen_subcommand_from completion; and __fish_is_nth_token 2' -a 'fish bash zsh'
 complete -c cch -n '__fish_is_nth_token 2; and not __fish_seen_subcommand_from use login remove name add completion usage sync mcp doctor roll mod unset version upgrade help' -a 'opus sonnet haiku fable'
 complete -c cch -n '__fish_seen_subcommand_from mod; and __fish_is_nth_token 2' -a 'install uninstall'
@@ -1854,7 +2049,7 @@ compdef _cch cch
 "#;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const REPO: &str = "campos2504/cch";
+const REPO: &str = "campos2504/conch";
 
 /// "0.10.1" > "0.9.3": compares the dotted numbers.
 fn is_newer(latest: &str, current: &str) -> bool {
@@ -1998,6 +2193,23 @@ mod tests {
         assert_eq!(a.len(), 2);
         assert_eq!(a[&1].name.as_deref(), Some("personal"));
         assert_eq!(a[&2].name, None);
+    }
+
+    #[test]
+    fn api_accounts_in_registry() {
+        let a = parse_registry(&json!({"1": {"dir": "/a"}, "2": {"dir": "/b", "api": true}, "3": {"dir": "/c", "api": "yes"}}));
+        assert!(!a[&1].api);
+        assert!(a[&2].api);
+        assert!(!a[&3].api); // only a real `true` counts
+    }
+
+    #[test]
+    fn api_key_shape() {
+        assert!(valid_key("sk-ant-api03-abcDEF_123-xyz0123456789"));
+        assert!(!valid_key("sk-ant-short"));
+        assert!(!valid_key("sk-other-api03-abcDEF_123-xyz0123456789"));
+        assert!(!valid_key("sk-ant-api03-abc def 0123456789 012345"));
+        assert!(!valid_key("sk-ant-api03-abc\"; delete-generic-password -s x 0123456789"));
     }
 
     #[test]
