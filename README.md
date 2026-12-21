@@ -193,7 +193,7 @@ cch work -hu -m "hi" # account "work", Haiku, sending a message
 | `cch 2 -m "text"` | Open the chat and send a first message (`-m`, `--message`) |
 | `cch 2 opus` / `cch 2 -os` | Open account 2 on the latest Opus (also `sonnet`/`-st`, `haiku`/`-hu`, `fable`/`-fe`) |
 | `cch -c` | Same as above, on the default account |
-| `cch auto [MODEL] [options]` | Open on the account with the most room left: the one whose fuller window (5h or 7d) is the emptiest. `cch auto -os -c` continues the conversation on Opus |
+| `cch auto [MODEL] [options]` | Open on the account whose 7-day quota resets first, so it is used before it is lost (first expired, first out: what expires later still has time to be used afterwards). Accounts with less than 10% left in either window are only picked if none has more. `cch auto -os -c` continues the conversation on Opus |
 
 ### Managing accounts
 

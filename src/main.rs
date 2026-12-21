@@ -29,7 +29,8 @@ cch - open Claude Code with another account, no re-login, same conversation
   cch opus | cch 3 -os -c
                          pick the model: opus/-os, sonnet/-st, haiku/-hu, fable/-fe
                          (= --model ALIAS: claude picks the latest version)
-  cch auto [-os] [-c]    open on the account with the most room left (5h and 7d)
+  cch auto [-os] [-c]    open on the account whose 7d quota resets first (use it
+                         before it is lost; skips accounts with <10% left)
   cch [options]          open on the default account; options go straight to claude
                          (-c, --resume ID, --model ...)
   cch use 3              set the default account (for this Claude dir)
@@ -112,7 +113,7 @@ fn target(accounts: &Accounts, a: &[String]) -> Result<(Option<u32>, Vec<String>
 
 const SUBS: &[(&str, &str)] = &[
     ("usage", "usage of all accounts"),
-    ("auto", "open on the account with the most room"),
+    ("auto", "open on the account whose quota expires first"),
     ("mcp", "MCP servers per account"),
     ("sync", "sync every account now"),
     ("doctor", "check (and --fix) the setup"),
@@ -1325,14 +1326,30 @@ fn query_all(accounts: &Accounts) -> Vec<(u32, Result<(Window, Window), String>)
     })
 }
 
-/// The account with the most room: the one whose fuller window (5h or 7d) is the emptiest; ties go to
-/// the emptier 5h window. Accounts that failed or are at 100% in either window are skipped.
-fn pick_auto(results: &[(u32, Result<(Window, Window), String>)]) -> Option<(u32, f64, f64)> {
-    results
+/// Below this much room (%, in the fuller window) an account would run out mid-chat: picked only if
+/// no account has more.
+const MIN_ROOM: f64 = 10.0;
+
+/// Which account `cch auto` opens: first expired, first out. Quota left unused when the 7-day window
+/// resets is lost, and spending first the quota that expires first is what wastes the least (the
+/// size of what is left does not change the order: 12% expiring in 3h still goes before 90% expiring
+/// in 20h, which has time to be used afterwards). Resets in the same hour tie, and the tie goes to
+/// the account with more room; an unknown reset goes last. Accounts with less than MIN_ROOM in
+/// either window only count if none has more. Accounts that failed or are at 100% are skipped.
+/// Returns (account, 5h %, 7d %, 7d reset).
+fn pick_auto(results: &[(u32, Result<(Window, Window), String>)]) -> Option<(u32, f64, f64, Option<i64>)> {
+    let ok: Vec<_> = results
         .iter()
-        .filter_map(|(n, r)| r.as_ref().ok().map(|((h5, _), (d7, _))| (*n, *h5, *d7)))
-        .filter(|&(_, h5, d7)| h5 < 100.0 && d7 < 100.0)
-        .min_by(|a, b| a.1.max(a.2).total_cmp(&b.1.max(b.2)).then(a.1.total_cmp(&b.1)))
+        .filter_map(|(n, r)| r.as_ref().ok().map(|((h5, _), (d7, t7))| (*n, *h5, *d7, *t7)))
+        .filter(|&(_, h5, d7, _)| h5 < 100.0 && d7 < 100.0)
+        .collect();
+    let room = |&(_, h5, d7, _): &(u32, f64, f64, Option<i64>)| 100.0 - h5.max(d7);
+    let hour = |&(_, _, _, t7): &(u32, f64, f64, Option<i64>)| t7.map_or(i64::MAX, |t| t.div_euclid(3_600_000));
+    let roomy: Vec<_> = ok.iter().filter(|&c| room(c) >= MIN_ROOM).copied().collect();
+    if roomy.is_empty() {
+        return ok.into_iter().max_by(|a, b| room(a).total_cmp(&room(b)));
+    }
+    roomy.into_iter().min_by(|a, b| hour(a).cmp(&hour(b)).then(room(b).total_cmp(&room(a))))
 }
 
 fn auto(args: &[String]) -> ExitCode {
@@ -1348,10 +1365,16 @@ fn auto(args: &[String]) -> ExitCode {
     let results = query_all(&accounts);
     let ok: Vec<_> = results.iter().filter(|(_, r)| r.is_ok()).map(|(n, r)| (*n, r.clone())).collect();
     cache_update(&ok.iter().map(|(n, r)| (*n, r.clone().unwrap())).collect::<Vec<_>>());
-    let Some((n, h5, d7)) = pick_auto(&results) else {
+    let Some((n, h5, d7, t7)) = pick_auto(&results) else {
         return erro("no account has room left (cch usage)");
     };
-    eprintln!("cch auto: account {} has the most room (5h {}% · 7d {}%)", label(&accounts, n), h5.round(), d7.round());
+    let reset = t7.map(|t| format!(", resets in {}", until(t))).unwrap_or_default();
+    eprintln!(
+        "cch auto: account {} — 7d {}% used{reset} (5h {}%): its quota is the first to go to waste",
+        label(&accounts, n),
+        d7.round(),
+        h5.round()
+    );
     open(Some(n), &rest)
 }
 
@@ -2307,10 +2330,21 @@ mod tests {
 
     #[test]
     fn auto_pick() {
-        let r = |h5: f64, d7: f64| Ok(((h5, None), (d7, None)));
-        let res = vec![(1, r(10.0, 90.0)), (2, r(40.0, 50.0)), (3, Err("x".to_string())), (4, r(100.0, 0.0)), (5, r(30.0, 50.0))];
-        assert_eq!(pick_auto(&res).map(|p| p.0), Some(5)); // 50 = 50, emptier 5h wins
-        assert_eq!(pick_auto(&[(1, r(100.0, 1.0))]), None);
+        const H: i64 = 3_600_000;
+        let r = |h5: f64, d7: f64, h: Option<i64>| Ok(((h5, None), (d7, h.map(|h| h * H))));
+        // 2 expires first: its 12% goes before 1's 90%, which still has 17h to be used
+        let res = vec![(1, r(0.0, 10.0, Some(20))), (2, r(0.0, 88.0, Some(3))), (3, Err("x".to_string())), (4, r(100.0, 0.0, Some(1)))];
+        assert_eq!(pick_auto(&res).map(|p| p.0), Some(2));
+        // 5 expires first but has 5% left: would run out mid-chat, so 1 wins
+        let res = vec![(1, r(0.0, 10.0, Some(144))), (5, r(0.0, 95.0, Some(1)))];
+        assert_eq!(pick_auto(&res).map(|p| p.0), Some(1));
+        // nobody has MIN_ROOM: the one with the most room
+        let res = vec![(1, r(95.0, 0.0, Some(1))), (2, r(0.0, 92.0, Some(100)))];
+        assert_eq!(pick_auto(&res).map(|p| p.0), Some(2));
+        // same hour: more room wins; an unknown reset goes last
+        let res = vec![(1, r(0.0, 50.0, Some(5))), (2, r(0.0, 20.0, Some(5))), (3, r(0.0, 0.0, None))];
+        assert_eq!(pick_auto(&res).map(|p| p.0), Some(2));
+        assert_eq!(pick_auto(&[(1, r(100.0, 1.0, None))]), None);
     }
 
     #[test]
