@@ -202,6 +202,10 @@ cch work -hu -m "hi" # account "work", Haiku, sending a message
 | `cch add N [-n NAME] [DIR]` | Register account `N` and log in once. `DIR` defaults to `~/.local/share/cch/accounts/N` (`-n`, `--name`) |
 | `cch add N --api [-n NAME] [DIR]` | Register an API-key account. Asks for the key (`sk-ant-…`) with the input hidden, or reads it from stdin: `cch add 3 --api < key.txt` |
 | `cch login N` | Log in to account `N` again (for an API account: asks for the key again) |
+| `cch desktop N` | Open the Claude Desktop app (macOS) on account `N`, in its own profile and window. Log in there once; the desktop login is separate from Claude Code's |
+| `cch desktop ls` | List desktop profiles: the e-mail logged in to each, the account's Claude Code login, and which windows are open |
+| `cch desktop add N` | Create account `N`'s desktop profile and open it to log in |
+| `cch desktop rm N [-y]` | Delete account `N`'s desktop profile (asks first; `-y` skips the question). The Claude Code login is not touched |
 | `cch name N NAME` | Set a name for account `N` (`cch name N -` removes it) |
 | `cch use N` | Set the default account for the current Claude config dir |
 | `cch unset` | Clear the default account; `claude` then uses its own login |

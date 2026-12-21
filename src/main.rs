@@ -41,6 +41,11 @@ cch - open Claude Code with another account, no re-login, same conversation
   cch add 5 --api [-n name]
                          register an API-key account (key asked hidden, kept in the
                          macOS Keychain; billed per token, skipped by cch auto)
+  cch desktop 5          open the Claude Desktop app (macOS) on account 5, in its own
+                         profile and window (log in there once)
+  cch desktop ls         desktop profiles: login e-mail, Claude Code login, open window
+  cch desktop add 5      create account 5's desktop profile and open it to log in
+  cch desktop rm 5 [-y]  delete account 5's desktop profile (asks first; -y skips)
   cch login 5            redo the login of account 5 (an API account: asks the key again)
   cch remove 5           unregister account 5 (the dir is kept; an API key is deleted)
   cch name 5 work        set an alias for account 5 (cch name 5 - removes it)
@@ -123,6 +128,7 @@ const SUBS: &[(&str, &str)] = &[
     ("use", "set the default account"),
     ("unset", "clear the default account"),
     ("add", "register an account"),
+    ("desktop", "open the Claude Desktop app on an account"),
     ("login", "redo an account's login"),
     ("remove", "unregister an account"),
     ("name", "set or remove an alias"),
@@ -2044,6 +2050,217 @@ fn mod_cmd(sub: Option<&str>) -> ExitCode {
     }
 }
 
+/* ---------------- Claude Desktop ---------------- */
+
+const DESKTOP_PREFIX: &str = "Claude-cch-";
+
+fn desktop_root() -> PathBuf {
+    home().join("Library/Application Support")
+}
+
+/// Profile of the Claude Desktop app for account `n`: its own login, chats and claude_desktop_config.json.
+fn desktop_profile(n: u32) -> PathBuf {
+    desktop_root().join(format!("{DESKTOP_PREFIX}{n}"))
+}
+
+/// Accounts that have a desktop profile, registered or not.
+fn desktop_profiles() -> Vec<u32> {
+    let mut v: Vec<u32> = fs::read_dir(desktop_root())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_prefix(DESKTOP_PREFIX)?.parse().ok())
+        .collect();
+    v.sort();
+    v
+}
+
+/// The `email_address` value in V8-serialized IndexedDB data: `email_address`, then a one-byte string
+/// (tag '"', varint length, bytes). The last one is the most recent.
+fn find_email(data: &[u8]) -> Option<String> {
+    const KEY: &[u8] = b"email_address";
+    let mut found = None;
+    let mut i = 0;
+    while let Some(p) = data[i..].windows(KEY.len()).position(|w| w == KEY) {
+        let mut j = i + p + KEY.len();
+        i = j;
+        if data.get(j) != Some(&b'"') {
+            continue;
+        }
+        j += 1;
+        let (mut len, mut shift) = (0usize, 0);
+        while let Some(&b) = data.get(j) {
+            j += 1;
+            len |= ((b & 0x7f) as usize) << shift;
+            shift += 7;
+            if b < 0x80 || shift > 28 {
+                break;
+            }
+        }
+        if let Some(e) = data.get(j..j + len).and_then(|b| std::str::from_utf8(b).ok())
+            && e.contains('@') && len <= 254 {
+                found = Some(e.to_string());
+            }
+    }
+    found
+}
+
+/// E-mail of the claude.ai account logged in to a desktop profile, read from the app's IndexedDB cache
+/// (no credentials are read). None before the first login.
+fn desktop_email(dir: &Path) -> Option<String> {
+    let db = dir.join("IndexedDB/https_claude.ai_0.indexeddb.leveldb");
+    let mut files: Vec<(SystemTime, PathBuf)> = fs::read_dir(db)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".log") || n.ends_with(".ldb")))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    files.sort();
+    files.iter().rev().find_map(|(_, f)| find_email(&fs::read(f).ok()?))
+}
+
+/// Desktop profiles with a Claude window open now.
+fn desktop_running() -> BTreeSet<u32> {
+    let Ok(out) = Command::new("ps").args(["-axo", "command"]).output() else { return BTreeSet::new() };
+    let root = desktop_root().join(DESKTOP_PREFIX);
+    let root = root.to_string_lossy();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let rest = &l[l.find(&format!("--user-data-dir={root}"))? + "--user-data-dir=".len() + root.len()..];
+            rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+        })
+        .collect()
+}
+
+fn desktop_target(accounts: &Accounts, arg: Option<&str>) -> Result<u32, String> {
+    match arg {
+        Some(s) => resolve(accounts, s),
+        None => default_account().ok_or_else(|| "no account given and no default account (cch use N)".into()),
+    }
+}
+
+/// `cch desktop [ACCOUNT]` / `cch desktop ls|add|rm ...`
+#[cfg(target_os = "macos")]
+fn desktop(args: &[String]) -> ExitCode {
+    let arg = |i: usize| args.get(i).map(String::as_str);
+    match arg(0) {
+        Some("ls" | "list") => desktop_ls(),
+        Some("add") => match arg(1) {
+            Some(s) => desktop_open(Some(s), true),
+            None => erro("usage: cch desktop add ACCOUNT"),
+        },
+        Some("rm" | "remove") => match arg(1) {
+            Some(s) => desktop_rm(s, args[2..].iter().any(|x| x == "-y" || x == "--yes")),
+            None => erro("usage: cch desktop rm ACCOUNT [-y]"),
+        },
+        Some("open") => desktop_open(arg(1), false),
+        other => desktop_open(other, false),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn desktop(_: &[String]) -> ExitCode {
+    erro("cch desktop is only available on macOS")
+}
+
+/// Opens a new Claude Desktop window on the account's own profile (`--user-data-dir`), so several
+/// desktop accounts run side by side. The desktop login is separate from Claude Code's.
+fn desktop_open(arg: Option<&str>, adding: bool) -> ExitCode {
+    let accounts = load();
+    let n = match desktop_target(&accounts, arg) {
+        Ok(n) => n,
+        Err(e) => return erro(&e),
+    };
+    let dir = desktop_profile(n);
+    let first = !dir.exists();
+    if adding && !first {
+        println!("account {} already has a desktop profile: opening it", label(&accounts, n));
+    }
+    if desktop_running().contains(&n) {
+        println!("the desktop profile of account {} is already open", label(&accounts, n));
+    }
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return erro(&format!("cannot create {}: {e}", dir.display()));
+    }
+    let ok = Command::new("open")
+        .args(["-n", "-a", "Claude", "--args"])
+        .arg(format!("--user-data-dir={}", dir.display()))
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        return erro("could not open the Claude Desktop app (is it installed?)");
+    }
+    println!("Claude Desktop on account {} (profile {})", label(&accounts, n), dir.display());
+    if first {
+        println!("new profile: log in there once. If the login comes back to another Claude");
+        println!("window, quit the other windows (Cmd+Q) and run cch desktop {n} again.");
+    }
+    ExitCode::SUCCESS
+}
+
+fn desktop_ls() -> ExitCode {
+    let accounts = load();
+    let profiles = desktop_profiles();
+    let running = desktop_running();
+    let tty = io::stdout().is_terminal();
+    let (b, d, r) = if tty { (BOLD, DIM, RESET) } else { ("", "", "") };
+    println!("{b}{:>3}  {:<12} {:<34} {:<34} window{r}", "no", "name", "desktop login", "claude code login");
+    for &n in accounts.keys().chain(profiles.iter().filter(|n| !accounts.contains_key(n))) {
+        let a = accounts.get(&n);
+        let name = a.and_then(|a| a.name.as_deref()).unwrap_or("-");
+        let dir = desktop_profile(n);
+        // (text, dimmed): padded before coloring so the columns line up
+        let desk = if !dir.exists() {
+            (format!("no profile (cch desktop add {n})"), true)
+        } else {
+            desktop_email(&dir).map_or(("not logged in".into(), true), |e| (e, false))
+        };
+        let code = a.map_or(("not registered".into(), true), |a| (who(n, a), false));
+        let cell = |(t, dim): (String, bool)| if dim { format!("{d}{t:<34}{r}") } else { format!("{t:<34}") };
+        let win = if running.contains(&n) { "open" } else { "" };
+        println!("{n:>3}  {name:<12} {} {} {win}", cell(desk), cell(code));
+    }
+    if profiles.is_empty() {
+        println!("{d}no desktop profiles yet: cch desktop add N{r}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn desktop_rm(s: &str, yes: bool) -> ExitCode {
+    let accounts = load();
+    // a profile left behind by an unregistered account can still be removed by number
+    let n = match resolve(&accounts, s) {
+        Ok(n) => n,
+        Err(_) if s.parse::<u32>().is_ok_and(|n| desktop_profile(n).exists()) => s.parse().unwrap(),
+        Err(e) => return erro(&e),
+    };
+    let dir = desktop_profile(n);
+    if !dir.exists() {
+        return erro(&format!("account {} has no desktop profile", label(&accounts, n)));
+    }
+    if desktop_running().contains(&n) {
+        return erro(&format!("the desktop profile of account {} is open: quit that window (Cmd+Q) first", label(&accounts, n)));
+    }
+    let who = desktop_email(&dir).unwrap_or_else(|| "not logged in".into());
+    if !yes {
+        print!("delete the desktop profile of account {} ({who}) at {}? [y/N] ", label(&accounts, n), dir.display());
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line).is_err() || !matches!(line.trim(), "y" | "Y" | "yes" | "s" | "sim") {
+            println!("nothing deleted");
+            return ExitCode::SUCCESS;
+        }
+    }
+    match fs::remove_dir_all(&dir) {
+        Ok(()) => {
+            println!("desktop profile of account {} deleted (the Claude Code login is untouched)", label(&accounts, n));
+            ExitCode::SUCCESS
+        }
+        Err(e) => erro(&format!("cannot delete {}: {e}", dir.display())),
+    }
+}
+
 fn erro(m: &str) -> ExitCode {
     eprintln!("cch: {m}");
     ExitCode::FAILURE
@@ -2087,11 +2304,11 @@ fn complete(only_accounts: bool) {
 const FISH: &str = r#"# cch completion for fish: cch completion fish | source
 complete -c cch -f
 complete -c cch -n '__fish_use_subcommand' -a '(cch __complete)'
-complete -c cch -n '__fish_seen_subcommand_from use login remove name; and __fish_is_nth_token 2' -a '(cch __complete accounts)'
+complete -c cch -n '__fish_seen_subcommand_from use desktop login remove name; and __fish_is_nth_token 2' -a '(cch __complete accounts)'
 complete -c cch -n '__fish_seen_subcommand_from add' -F
 complete -c cch -n '__fish_seen_subcommand_from add' -l api -d 'API-key account, billed per token'
 complete -c cch -n '__fish_seen_subcommand_from completion; and __fish_is_nth_token 2' -a 'fish bash zsh'
-complete -c cch -n '__fish_is_nth_token 2; and not __fish_seen_subcommand_from use login remove name add completion usage sync mcp doctor roll mod unset version upgrade help' -a 'opus sonnet haiku fable'
+complete -c cch -n '__fish_is_nth_token 2; and not __fish_seen_subcommand_from use desktop login remove name add completion usage sync mcp doctor roll mod unset version upgrade help' -a 'opus sonnet haiku fable'
 complete -c cch -n '__fish_seen_subcommand_from mod; and __fish_is_nth_token 2' -a 'install uninstall'
 complete -c cch -n '__fish_seen_subcommand_from doctor' -l fix -d 'repair what can be repaired'
 complete -c cch -o os -d 'model: Opus'
@@ -2120,7 +2337,7 @@ _cch() {
     COMPREPLY=($(compgen -W "$(cch __complete | cut -f1)" -- "$cur"))
   elif [[ $COMP_CWORD -eq 2 ]]; then
     case $sub in
-      use|login|remove|name) COMPREPLY=($(compgen -W "$(cch __complete accounts | cut -f1)" -- "$cur"));;
+      use|desktop|login|remove|name) COMPREPLY=($(compgen -W "$(cch __complete accounts | cut -f1)" -- "$cur"));;
       completion) COMPREPLY=($(compgen -W "fish bash zsh" -- "$cur"));;
       add) compopt -o dirnames 2>/dev/null;;
       doctor) COMPREPLY=($(compgen -W "--fix" -- "$cur"));;
@@ -2148,7 +2365,7 @@ _cch() {
     _describe 'account or command' c
   elif (( CURRENT == 3 )); then
     case $words[2] in
-      use|login|remove|name) c=("${(@f)$(cch __complete accounts | tr '\t' ':')}"); _describe account c;;
+      use|desktop|login|remove|name) c=("${(@f)$(cch __complete accounts | tr '\t' ':')}"); _describe account c;;
       completion) c=(fish bash zsh); _describe shell c;;
       add) _files -/;;
       doctor) c=('--fix:repair what can be repaired'); _describe option c;;
@@ -2235,6 +2452,7 @@ fn main() -> ExitCode {
         "roll" => roll(),
         "mod" => mod_cmd(arg(1)),
         "add" => add(&a[1..]),
+        "desktop" => desktop(&a[1..]),
         "login" => arg(1).map_or_else(|| erro("usage: cch login ACCOUNT"), relogin),
         "remove" => arg(1).map_or_else(|| erro("usage: cch remove ACCOUNT"), remove),
         "name" => match (arg(1), arg(2)) {
@@ -2284,6 +2502,16 @@ mod tests {
         assert!(target(&a, &v(&["opus", "-st"])).is_err());
         assert!(target(&a, &v(&["-os", "-hu"])).is_err());
         assert!(check_alias(&a, 2, "opus").is_err());
+    }
+
+    #[test]
+    fn desktop_email_parsing() {
+        let rec = |e: &str| [b"x\"\x0demail_address\"".as_slice(), &[e.len() as u8], e.as_bytes(), b"\"\x09full_name"].concat();
+        assert_eq!(find_email(&rec("a@x.com")), Some("a@x.com".into()));
+        assert_eq!(find_email(&[rec("old@x.com"), rec("new@x.com")].concat()), Some("new@x.com".into()));
+        assert_eq!(find_email(b"email_address\"\x05nomail"), None);
+        assert_eq!(find_email(b"email_address"), None);
+        assert_eq!(find_email(b"email_address\"\xff"), None);
     }
 
     #[test]
