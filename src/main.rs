@@ -5,12 +5,14 @@
 // history entries (projects/, history.jsonl, ...) are links into the Claude dir in use ($CLAUDE_CONFIG_DIR or
 // ~/.claude), so `-c`/`--resume` work across accounts.
 // Usage (5h/7d) is read through claude itself (get_usage), which also refreshes the account's login.
+mod mcp_server;
+
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, BufRead, BufReader, IsTerminal, Write},
-    os::unix::process::CommandExt,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     sync::mpsc,
@@ -50,6 +52,8 @@ cch - open Claude Code with another account, no re-login, same conversation
   cch remove 5           unregister account 5 (the dir is kept; an API key is deleted)
   cch name 5 work        set an alias for account 5 (cch name 5 - removes it)
   cch mcp                MCP servers and which accounts have them
+  cch mcp install        add cch's own MCP server to Claude Code, on every account: ask
+                         Claude about usage and accounts (cch mcp uninstall removes it)
   cch sync               share settings, plugins and MCP servers with every account now
   cch doctor [--fix]     check accounts, links, logins and MCP servers (--fix repairs)
   cch roll               the conch rolls across the terminal
@@ -146,9 +150,11 @@ const HOME_ENV: &str = "CCH_HOME_CONFIG";
 const SHARED: &[&str] = &[
     "projects", "history.jsonl", "file-history", "todos", "plans", "shell-snapshots", "session-env", "paste-cache",
     "settings.json", "CLAUDE.md", "agents", "commands", "skills", "plugins", "dev-mods",
+    "sessions", // the chats open now: claude finds the others there to message them (ListAgents, SendMessage)
 ];
 /// Shared dirs whose contents are merged into the shared dir (not kept aside) when an account has its own.
-const MERGED: &[&str] = &["dev-mods"];
+/// For sessions/ this keeps the chats already open reachable: their files move, their path stays valid.
+const MERGED: &[&str] = &["dev-mods", "sessions"];
 /// Shared entries created in the Claude dir in use when missing (files listed here, the rest are dirs).
 const SHARED_FILES: &[&str] = &["history.jsonl", "settings.json", "CLAUDE.md"];
 const STALE_MS: i64 = 10 * 60 * 1000; // cache older than this is flagged in completions
@@ -551,6 +557,10 @@ fn link_shared(acch: &Path, base: &Path) -> io::Result<()> {
             fs::OpenOptions::new().create(true).append(true).open(&target)?;
         } else if !target.exists() {
             fs::create_dir_all(&target)?;
+            if *name == "sessions" {
+                // holds the keys of the open chats: private, as claude creates it
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o700))?;
+            }
         }
         let link = acch.join(name);
         match fs::symlink_metadata(&link) {
@@ -1799,7 +1809,13 @@ fn set_name(acch: &str, name: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `cch sync`: links and settings of every account, as opening each one would do.
+/// Links and settings of every account, as opening each one would do.
+fn sync_all(accounts: &Accounts, base: &Path) -> Vec<(u32, io::Result<()>)> {
+    let one = |n| link_shared(&account_dir(accounts, n), base).and_then(|_| sync_settings(accounts, n, base));
+    accounts.keys().map(|&n| (n, one(n))).collect()
+}
+
+/// `cch sync`
 fn sync() -> ExitCode {
     let accounts = load();
     if accounts.is_empty() {
@@ -1807,9 +1823,7 @@ fn sync() -> ExitCode {
     }
     let base = claude_dir();
     let mut failed = false;
-    for &n in accounts.keys() {
-        let dir = account_dir(&accounts, n);
-        let r = link_shared(&dir, &base).and_then(|_| sync_settings(&accounts, n, &base));
+    for (n, r) in sync_all(&accounts, &base) {
         match r {
             Ok(()) => println!("account {}: ok", label(&accounts, n)),
             Err(e) => {
@@ -2310,6 +2324,7 @@ complete -c cch -n '__fish_seen_subcommand_from add' -l api -d 'API-key account,
 complete -c cch -n '__fish_seen_subcommand_from completion; and __fish_is_nth_token 2' -a 'fish bash zsh'
 complete -c cch -n '__fish_is_nth_token 2; and not __fish_seen_subcommand_from use desktop login remove name add completion usage sync mcp doctor roll mod unset version upgrade help' -a 'opus sonnet haiku fable'
 complete -c cch -n '__fish_seen_subcommand_from mod; and __fish_is_nth_token 2' -a 'install uninstall'
+complete -c cch -n '__fish_seen_subcommand_from mcp; and __fish_is_nth_token 2' -a 'install uninstall serve'
 complete -c cch -n '__fish_seen_subcommand_from doctor' -l fix -d 'repair what can be repaired'
 complete -c cch -o os -d 'model: Opus'
 complete -c cch -o st -d 'model: Sonnet'
@@ -2341,8 +2356,9 @@ _cch() {
       completion) COMPREPLY=($(compgen -W "fish bash zsh" -- "$cur"));;
       add) compopt -o dirnames 2>/dev/null;;
       doctor) COMPREPLY=($(compgen -W "--fix" -- "$cur"));;
+      mcp) COMPREPLY=($(compgen -W "install uninstall serve" -- "$cur"));;
       mod) COMPREPLY=($(compgen -W "install uninstall" -- "$cur"));;
-      usage|sync|mcp|unset|version|upgrade|help) ;;
+      usage|sync|unset|version|upgrade|help) ;;
       *) COMPREPLY=($(compgen -W "opus sonnet haiku fable" -- "$cur"));;
     esac
   elif [[ $sub == add ]]; then
@@ -2369,8 +2385,9 @@ _cch() {
       completion) c=(fish bash zsh); _describe shell c;;
       add) _files -/;;
       doctor) c=('--fix:repair what can be repaired'); _describe option c;;
+      mcp) c=('install:add the cch MCP server to Claude Code' 'uninstall:remove it' 'serve:run it on stdio'); _describe command c;;
       mod) c=('install:add the mod to Claude Code' 'uninstall:remove the mod'); _describe command c;;
-      usage|sync|mcp|unset|version|upgrade|help) ;;
+      usage|sync|unset|version|upgrade|help) ;;
       *) c=(opus sonnet haiku fable); _describe model c;;
     esac
   elif [[ $words[2] == add ]]; then
@@ -2447,7 +2464,13 @@ fn main() -> ExitCode {
         "unset" => use_account(None),
         "auto" => auto(&a[1..]),
         "sync" => sync(),
-        "mcp" => mcp(),
+        "mcp" => match arg(1) {
+            None => mcp(),
+            Some("serve") => mcp_server::serve(),
+            Some("install") => mcp_server::install(true),
+            Some("uninstall" | "remove") => mcp_server::install(false),
+            Some(_) => erro("usage: cch mcp [install|uninstall|serve]"),
+        },
         "doctor" => doctor(&a[1..]),
         "roll" => roll(),
         "mod" => mod_cmd(arg(1)),
@@ -2731,6 +2754,23 @@ mod tests {
         sync_mcp(&mut a1, &mut base, &mut s1, true);
         assert!(a1["mcpServers"].get("posthog").is_none());
         assert!(!s1.contains("posthog"));
+    }
+
+    #[test]
+    fn open_chats_shared() {
+        let t = env::temp_dir().join(format!("cch-test-sessions-{}", std::process::id()));
+        let (base, a, b) = (t.join("base"), t.join("a"), t.join("b"));
+        for (d, pid) in [(&a, "10"), (&b, "20")] {
+            fs::create_dir_all(d.join("sessions")).unwrap();
+            fs::write(d.join("sessions").join(format!("{pid}.json")), pid).unwrap();
+            link_shared(d, &base).unwrap();
+        }
+        // each account sees the chats of the other, and nothing was put aside
+        assert_eq!(fs::read_to_string(a.join("sessions/20.json")).unwrap(), "20");
+        assert_eq!(fs::read_to_string(b.join("sessions/10.json")).unwrap(), "10");
+        assert!(!a.join("sessions.cch-bak").exists());
+        assert_eq!(fs::metadata(base.join("sessions")).unwrap().permissions().mode() & 0o777, 0o700);
+        fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]

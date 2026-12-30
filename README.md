@@ -29,10 +29,12 @@ The conversation is the shell and stays put. The account is the crab that moves 
 
 - **One-command switching.** `cch 2` opens Claude Code on account 2; `cch 2 -c` continues where you left off.
 - **Shared history.** Every account sees the same conversations, so `-c`, `--resume` and `/resume` work across accounts.
+- **Chats that talk to each other.** An open chat can send a request to another one, even on a different account. See [Messages between chats](#messages-between-chats).
 - **No login interruptions.** Each chat refreshes its own login, safely alongside other chats on the same account.
 - **Usage overview.** `cch` shows the 5-hour and 7-day usage, reset times and login status of all accounts. Reading usage costs no tokens.
 - **Your setup follows you.** Settings, `CLAUDE.md`, skills, agents, commands, plugins, mods in development, folder trust and MCP servers are the same on every account.
 - **API-key accounts.** Besides subscriptions, register a pay-per-token account with `cch add 3 --api`. The key is kept in the macOS Keychain, never on the command line.
+- **Ask Claude about your accounts.** `cch mcp install` adds an MCP server, so you can ask "which account has the most room?" inside a chat. See [MCP server](#mcp-server).
 - **Aliases and a default account.** Refer to accounts by number or by name (`cch work`), and set a default with `cch use`.
 - **Shell completions** for fish, bash and zsh, including account names and current usage.
 - **Small, dependency-free binary**, written in Rust.
@@ -218,6 +220,7 @@ cch work -hu -m "hi" # account "work", Haiku, sending a message
 | `cch`, `cch usage` | Usage of all accounts (`--usage`). The default account is marked `*` |
 | `cch usage --watch` | Refresh the usage table every 60 seconds (`-w`) |
 | `cch mcp` | MCP servers and which accounts (and the Claude dir in use) have them |
+| `cch mcp install` | Add cch's own [MCP server](#mcp-server) to Claude Code on every account; `cch mcp uninstall` removes it |
 | `cch sync` | Share settings, plugins and MCP servers with every account now, instead of when each one is opened |
 | `cch doctor` | Check `claude`, the default account, logins, shared links and MCP servers; `--fix` repairs what syncing can |
 | `cch roll` | Watch the conch roll across the terminal. Just for fun; plain `cch` also plays the conch worrying as its crab leaves and smiling when a new one moves in |
@@ -226,6 +229,42 @@ cch work -hu -m "hi" # account "work", Haiku, sending a message
 | `cch version` | Print the version (`-v`, `--version`) |
 | `cch upgrade` | Upgrade to the latest release (`-u`, `--upgrade`) |
 | `cch help` | Show help (`-h`, `--help`) |
+
+### Messages between chats
+
+Chats opened with `cch` can message each other, whatever account each one runs on. Just ask Claude:
+
+```
+which other sessions are open?
+ask the session "api" to run the tests and tell you the result
+```
+
+Name a chat when opening it, so it is easy to refer to: `cch 2 --name api` (or `/rename api` inside it).
+
+This is Claude Code's own messaging between sessions; `cch` only shares the list of open chats between accounts. The chat that receives a message acts within its own permissions, never treats the message as your approval, and spends its own account's usage. A message to a chat in a different permission mode may be held there until you accept it.
+
+After upgrading from a version without this, run `cch sync` once to include the chats already open.
+
+### MCP server
+
+`cch mcp install` adds cch as an MCP server to your Claude config dir and every account. Restart open chats, then ask Claude things like "how much of my limits is left?" or "which account should I use now?".
+
+| Tool | What it does |
+| --- | --- |
+| `usage` | 5-hour and 7-day usage, reset times and e-mail of every account, and which one the chat runs on |
+| `best_account` | The account `cch auto` would open, why, and the command to continue the conversation on it |
+| `mcp_servers` | Which accounts have which MCP servers |
+| `doctor` | The `cch doctor` report (never repairs) |
+| `sync` | Same as `cch sync` |
+| `set_default_account` | Same as `cch use N` |
+
+Reading usage spends no tokens of the limits, but tool results, including account e-mails, become part of the conversation. Claude cannot move a running chat to another account: it gives you the command to run after exiting. Adding, removing and logging in to accounts stay in the terminal.
+
+For other MCP clients, such as Claude Desktop, configure a stdio server with the full path of `cch` (see `which cch`):
+
+```json
+{ "mcpServers": { "cch": { "command": "/opt/homebrew/bin/cch", "args": ["mcp", "serve"] } } }
+```
 
 ### Shell completions
 
@@ -252,7 +291,7 @@ Colors and animations are only used on an interactive terminal, so output piped 
 
 Each account is a Claude config dir with its own login. When you run `cch 2`:
 
-1. **The conversation is shared.** In the account's directory, `cch` replaces the conversation entries (`projects/`, `history.jsonl`, `file-history/`, `todos/`, `plans/`, ...) and your own settings and extensions (`settings.json`, `CLAUDE.md`, `skills/`, `agents/`, `commands/`, `plugins/`, `dev-mods/`) with links to your Claude config dir. Anything that was already there is kept as `<name>.cch-bak`.
+1. **The conversation is shared.** In the account's directory, `cch` replaces the conversation entries (`projects/`, `history.jsonl`, `file-history/`, `todos/`, `plans/`, ...), the list of open chats (`sessions/`) and your own settings and extensions (`settings.json`, `CLAUDE.md`, `skills/`, `agents/`, `commands/`, `plugins/`, `dev-mods/`) with links to your Claude config dir. Anything that was already there is kept as `<name>.cch-bak`.
 2. **Your per-folder settings are copied.** Folder trust, approved tools and MCP servers from `.claude.json` are merged into the account. MCP servers go both ways: one added (or removed) while using any account reaches the others the next time cch opens them, so `cch 4 -c` keeps the MCP servers you set up on account 3. The account's own login data is never touched.
 3. **Claude Code runs with the account's directory.** `claude` starts with `CLAUDE_CONFIG_DIR` set to the account dir, so it refreshes the login by itself and coordinates with any other process using the same account.
 
